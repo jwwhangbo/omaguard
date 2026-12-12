@@ -20,12 +20,12 @@ class HelperCompatibilityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             helper = root / "metrics"
-            helper.write_bytes(backend.SYSTEM_CODE.read_bytes())
+            helper.write_bytes(backend.metrics_helper_code())
             helper.chmod(0o755)
             policy = root / "metrics.policy"
             policy.write_bytes(system.POLICY_DATA)
             updated = root / "system.py"
-            updated.write_bytes(helper.read_bytes() + b"\n# Unrelated tunnel update\n")
+            updated.write_bytes(backend.SYSTEM_CODE.read_bytes() + b"\n# Unrelated tunnel update\n")
             with patch.multiple(system, HELPER=helper, POLICY=policy), patch.object(backend, "SYSTEM_CODE", updated):
                 self.assertTrue(backend.helper_ready())
 
@@ -258,13 +258,23 @@ class ProfilesTest(unittest.TestCase):
         observed = []
         index = 0
 
-        def simulate(command, **_):
+        class FakeProcess:
+            pid = 12345
+
+            def __init__(self, code):
+                self.code = code
+
+            def wait(self, timeout=None):
+                return self.code
+
+        def simulate(command, **kwargs):
             nonlocal index
+            self.assertTrue(kwargs.get("start_new_session"))
             observed.append(command[-1].read_bytes())
             index = 42 if command[1] == "up" else 0
-            return type("Result", (), {"returncode": 0})()
+            return FakeProcess(0)
 
-        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(system.subprocess, "run", side_effect=simulate):
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(system.subprocess, "Popen", side_effect=simulate):
             system.change(1000, "up", "test", HOOK)
             _, marker = system.paths(1000, "test")
             self.assertEqual(system.active_index(marker, "test"), 42)
@@ -273,14 +283,60 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(observed, [HOOK, HOOK])
 
     def test_failed_up_does_not_claim_an_external_interface(self):
+        fake = type("FakeProcess", (), {"pid": 12345, "wait": lambda self, timeout=None: 1})()
         with patch.object(system, "interface_index", side_effect=[0, 41]), patch.object(
-            system.subprocess, "run", return_value=type("Result", (), {"returncode": 1})()
+            system.subprocess, "Popen", return_value=fake
         ):
             with self.assertRaisesRegex(system.Failure, "connectFailed"):
                 system.change(1000, "up", "test", HOOK)
         snapshot, marker = system.paths(1000, "test")
         self.assertFalse(marker.exists())
         self.assertFalse(snapshot.exists())
+
+    def test_stalled_wg_quick_times_out_kills_process_group_and_releases_lock(self):
+        import subprocess
+        import sys
+
+        real_popen = subprocess.Popen
+        child_pid_file = self.locations / "child.pid"
+        script = (
+            "import pathlib, subprocess, sys, time; "
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid)); "
+            "time.sleep(60)"
+        )
+
+        def spawn_stalled(command, **kwargs):
+            return real_popen([sys.executable, "-c", script], **{k: v for k, v in kwargs.items() if k not in ("cwd", "env")})
+
+        with patch.multiple(system, WG_QUICK_TIMEOUT=0.2, WG_QUICK_GRACE=0.2), patch.object(
+            system, "interface_index", return_value=0
+        ), patch.object(system.subprocess, "Popen", side_effect=spawn_stalled):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", HOOK)
+
+        if child_pid_file.exists():
+            child_pid = int(child_pid_file.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+        snapshot, marker = system.paths(1000, "test")
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+        # Shared operation lock must be released so a follow-up operation can proceed.
+        with system.operation_lock(timeout=0.2):
+            pass
+
+    def test_operation_lock_times_out_when_held(self):
+        import fcntl
+
+        system.RUNTIME.mkdir(mode=0o755, exist_ok=True)
+        with (system.RUNTIME / "lock").open("ab") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(system.Failure, "operationFailed"):
+                with system.operation_lock(timeout=0.1):
+                    pass
 
     def test_discover_and_stop_systemd_tunnel_then_offer_reconnect(self):
         self.live.update(home=10, travel=12)

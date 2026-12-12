@@ -85,9 +85,36 @@ BarWidget {
     errors = updated
   }
 
+  function operationTimeout(action) {
+    return (action === "list" || action === "editFields" || action === "import") ? 15000 : 120000
+  }
+
+  function timeoutError(action) {
+    if (action === "up") return "connectFailed"
+    if (action === "down") return "disconnectFailed"
+    return "operationFailed"
+  }
+
+  function runQueued() {
+    if (!queuedRequest || request || operation.running) return
+    const next = queuedRequest
+    queuedRequest = null
+    Qt.callLater(() => perform(next.action, next.name, next.args))
+  }
+
+  function abortOperation() {
+    const stalled = request
+    if (!stalled) return
+    if (operation.running) {
+      operation.running = false
+      operationKillTimer.restart()
+    }
+    complete({ ok: false, error: timeoutError(stalled.action) })
+  }
+
   function perform(action, name, args) {
     if (request || operation.running) {
-      if (request?.action === "list" && action !== "list")
+      if ((!request || request.action === "list") && action !== "list")
         queuedRequest = { action, name, args }
       return
     }
@@ -98,6 +125,9 @@ BarWidget {
     operation.stdinEnabled = action === "saveProfile"
     operation.command = ["/usr/bin/python", "-B", root.program, action].concat(
       operation.stdinEnabled ? values.slice(0, 3) : values)
+    operationKillTimer.stop()
+    operationWatchdog.interval = operationTimeout(action)
+    operationWatchdog.restart()
     operation.running = true
   }
 
@@ -144,17 +174,14 @@ BarWidget {
   }
 
   function complete(result) {
+    operationWatchdog.stop()
     const finished = request
     request = null
     if (!finished) return
-    if (queuedRequest) {
-      const next = queuedRequest
-      queuedRequest = null
-      Qt.callLater(() => perform(next.action, next.name, next.args))
-    }
+    if (!operation.running) runQueued()
     if (!result.ok) {
       if (result.error !== "cancelled") setError(finished.name, result.error)
-      if (finished.action !== "list") Qt.callLater(refresh)
+      if (finished.action !== "list" && !operation.running) Qt.callLater(refresh)
       return
     }
     if (result.edited) editDraft = null
@@ -256,6 +283,8 @@ BarWidget {
   }
 
   Timer { id: transitionTimer; interval: 2000; onTriggered: root.transitionText = "" }
+  Timer { id: operationWatchdog; onTriggered: root.abortOperation() }
+  Timer { id: operationKillTimer; interval: 2000; onTriggered: if (operation.running) operation.signal(9) }
   Timer { interval: 4000; running: true; repeat: true; onTriggered: root.refresh() }
   Timer { interval: 1000; running: root.sampling; repeat: true; onTriggered: root.readMetrics() }
 
@@ -268,7 +297,16 @@ BarWidget {
       }
     }
     stdout: StdioCollector { id: resultOutput }
-    onExited: root.complete(root.parseReply(resultOutput.text))
+    onExited: {
+      operationWatchdog.stop()
+      operationKillTimer.stop()
+      if (!root.request) {
+        if (root.queuedRequest) root.runQueued()
+        else Qt.callLater(root.refresh)
+        return
+      }
+      root.complete(root.parseReply(resultOutput.text))
+    }
   }
 
   Process {

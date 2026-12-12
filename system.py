@@ -2,12 +2,14 @@
 """Privileged Omaguard operations. Only metrics is exposed without a prompt."""
 
 import base64
-import hashlib
+import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -16,6 +18,9 @@ import tempfile
 import time
 
 LIMIT = 256 * 1024
+WG_QUICK_TIMEOUT = 30
+WG_QUICK_GRACE = 2
+LOCK_TIMEOUT = 30
 NAME = re.compile(r"[A-Za-z0-9_=+.-]{1,15}\Z")
 RUNTIME = Path("/run/omaguard")
 SYSTEM = Path("/etc/wireguard")
@@ -149,15 +154,65 @@ def service_action(action, name, data, approval):
 
     unit = "wg-quick@" + name + ".service"
     subprocess.run(["/usr/bin/systemctl", action, "--", unit], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=WG_QUICK_TIMEOUT)
     return {}
+
+
+@contextlib.contextmanager
+def acquire_lock(path, timeout=LOCK_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    with path.open("ab") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Failure("operationFailed") from error
+                time.sleep(min(0.05, remaining))
+        yield
+
+
+@contextlib.contextmanager
+def operation_lock(timeout=LOCK_TIMEOUT):
+    RUNTIME.mkdir(mode=0o755, exist_ok=True)
+    with acquire_lock(RUNTIME / "lock", timeout=timeout):
+        yield
+
+
+def terminate_process_group(process):
+    for sig, wait in ((signal.SIGTERM, WG_QUICK_GRACE), (signal.SIGKILL, None)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    process.wait()
+
+
+def run_wg_quick(action, working_config):
+    process = subprocess.Popen(
+        ["/usr/bin/wg-quick", action, working_config],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd="/", env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
+        start_new_session=True,
+    )
+    try:
+        return process.wait(timeout=WG_QUICK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        terminate_process_group(process)
+        return None
 
 
 def change(uid, action, name, config):
     name = valid_name(name)
-    RUNTIME.mkdir(mode=0o755, exist_ok=True)
-    with (RUNTIME / "lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with operation_lock():
         return change_locked(uid, action, name, config)
 
 
@@ -198,27 +253,21 @@ def change_locked(uid, action, name, config):
     with tempfile.TemporaryDirectory(dir=snapshot.parent) as directory:
         working_config = Path(directory) / snapshot.name
         atomic_write(working_config, snapshot.read_bytes(), 0o600)
-        result = subprocess.run(
-            ["/usr/bin/wg-quick", action, working_config],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=False, cwd="/", env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
-        )
+        returncode = run_wg_quick(action, working_config)
     index = interface_index(name)
-    if index and ((action == "up" and not result.returncode) or index == active):
+    if index and ((action == "up" and returncode == 0) or index == active):
         atomic_write(marker, str(index).encode(), 0o644)
     else:
         snapshot.unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
-    if result.returncode or (action == "up" and not index) or (action == "down" and index == active):
+    if returncode != 0 or (action == "up" and not index) or (action == "down" and index == active):
         raise Failure("connectFailed" if action == "up" else "disconnectFailed")
     return {}
 
 
 def reconnect(uid, name, config):
     name = valid_name(name)
-    RUNTIME.mkdir(mode=0o755, exist_ok=True)
-    with (RUNTIME / "lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with operation_lock():
         return reconnect_locked(uid, name, config)
 
 
@@ -317,9 +366,7 @@ def privileged_request(request, uid):
         if not data or len(data) > LIMIT:
             raise Failure("invalidEdit")
         if action == "editService":
-            RUNTIME.mkdir(mode=0o755, exist_ok=True)
-            with (RUNTIME / "lock").open("ab") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with operation_lock():
                 return edit_service(uid, request["name"], data, request["previous"],
                                     request["serviceActive"], request["directActive"])
         return reconnect(uid, request["name"], data)

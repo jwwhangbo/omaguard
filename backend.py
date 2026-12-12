@@ -1,7 +1,6 @@
 """Unprivileged entry point for the Omaguard widget."""
 
 import base64
-import fcntl
 import hashlib
 import inspect
 import ipaddress
@@ -366,8 +365,7 @@ def execute(args):
         return snapshot()
 
     name = system.valid_name(extra[0])
-    with (STORE / "lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with system.acquire_lock(STORE / "lock"):
         destination = profile(name)
         if action in ("start", "stop", "enable", "disable"):
             mode, supplied = (extra[1:] or ["check", ""])
