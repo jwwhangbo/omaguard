@@ -215,8 +215,8 @@ class ProfilesTest(unittest.TestCase):
             with self.assertRaisesRegex(system.Failure, "operationFailed"):
                 system.edit_service(os.getuid(), "edit", new, digest, True, False)
         self.assertEqual(path.read_bytes(), old)
-        self.assertNotIn("edit", self.services)
-        self.assertEqual([entry.args[0] for entry in call.call_args_list], ["stop", "start"])
+        self.assertIn("edit", self.services)
+        self.assertEqual([entry.args[0] for entry in call.call_args_list], ["stop", "start", "start"])
 
     def test_hook_approval_is_bound_to_exact_content(self):
         config = self.locations / "test.conf"
@@ -327,6 +327,131 @@ class ProfilesTest(unittest.TestCase):
         # Shared operation lock must be released so a follow-up operation can proceed.
         with system.operation_lock(timeout=0.2):
             pass
+
+    def test_timed_out_up_rolls_back_positively_verified_interface(self):
+        calls = []
+        index = 0
+        keyed = b"[Interface]\nPrivateKey = privkey\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = peer\n"
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append((action, working_config.read_bytes(), timeout))
+            if action == "up":
+                index = 42
+                self.live["test"] = 42
+                return None
+            index = 0
+            self.live.pop("test", None)
+            return 0
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ), patch.object(system, "config_public_key", return_value=b"PUBKEY=="), patch.object(
+            system, "interface_public_key", return_value=b"PUBKEY=="
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", keyed)
+
+        self.assertEqual(calls, [("up", keyed, None), ("down", keyed, system.WG_QUICK_CLEANUP_TIMEOUT)])
+        snapshot, marker = system.paths(1000, "test")
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_timed_out_up_retains_state_when_rollback_leaves_verified_interface(self):
+        calls = []
+        index = 0
+        keyed = b"[Interface]\nPrivateKey = privkey\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = peer\n"
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append((action, working_config.read_bytes(), timeout))
+            if action == "up":
+                index = 42
+                self.live["test"] = 42
+                return None
+            if timeout is not None:
+                return None
+            index = 0
+            self.live.pop("test", None)
+            return 0
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ), patch.object(system, "config_public_key", return_value=b"PUBKEY=="), patch.object(
+            system, "interface_public_key", return_value=b"PUBKEY=="
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", keyed)
+            snapshot, marker = system.paths(1000, "test")
+            self.assertEqual(snapshot.read_bytes(), keyed)
+            self.assertEqual(system.active_index(marker, "test"), 42)
+            system.change(1000, "down", "test", b"")
+            self.assertEqual(system.active_index(marker, "test"), 0)
+
+        self.assertEqual(
+            calls,
+            [("up", keyed, None), ("down", keyed, system.WG_QUICK_CLEANUP_TIMEOUT), ("down", keyed, None)],
+        )
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_timed_out_up_leaves_ambiguous_same_name_interface_alone(self):
+        calls = []
+        index = 0
+        keyed = b"[Interface]\nPrivateKey = privkey\nAddress = 10.8.0.2/24\n[Peer]\nPublicKey = peer\n"
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append(action)
+            index = 41
+            self.live["test"] = 41
+            return None
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ), patch.object(system, "config_public_key", return_value=b"PUBKEY=="), patch.object(
+            system, "interface_public_key", return_value=b"OTHERKEY=="
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", keyed)
+
+        self.assertEqual(calls, ["up"])
+        snapshot, marker = system.paths(1000, "test")
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_reconnect_restores_previous_tunnel_on_failure(self):
+        index = 42
+        old = b"[Interface]\nPrivateKey = priv\nAddress = 10.8.0.2/24\n"
+        new = b"[Interface]\nPrivateKey = priv\nAddress = 10.8.0.3/24\n"
+        snapshot, marker = system.paths(1000, "test")
+        snapshot.parent.mkdir(parents=True)
+        marker.parent.mkdir(parents=True)
+        snapshot.write_bytes(old)
+        marker.write_text("42")
+        calls = []
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            data = working_config.read_bytes()
+            calls.append((action, data))
+            if action == "down":
+                index = 0
+                return 0
+            if data == new:
+                return 1
+            index = 43
+            return 0
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ):
+            with self.assertRaisesRegex(system.Failure, "editReconnectFailed"):
+                system.reconnect(1000, "test", new)
+            self.assertEqual(snapshot.read_bytes(), old)
+            self.assertEqual(system.active_index(marker, "test"), 43)
+
+        self.assertEqual(calls, [("down", old), ("up", new), ("up", old)])
 
     def test_operation_lock_times_out_when_held(self):
         import fcntl
