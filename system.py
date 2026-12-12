@@ -19,7 +19,6 @@ import time
 
 LIMIT = 256 * 1024
 WG_QUICK_TIMEOUT = 30
-WG_QUICK_CLEANUP_TIMEOUT = 10
 WG_QUICK_GRACE = 2
 LOCK_TIMEOUT = 30
 NAME = re.compile(r"[A-Za-z0-9_=+.-]{1,15}\Z")
@@ -197,7 +196,7 @@ def terminate_process_group(process):
     process.wait()
 
 
-def run_wg_quick(action, working_config, timeout=None):
+def run_wg_quick(action, working_config):
     process = subprocess.Popen(
         ["/usr/bin/wg-quick", action, working_config],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -205,20 +204,10 @@ def run_wg_quick(action, working_config, timeout=None):
         start_new_session=True,
     )
     try:
-        return process.wait(timeout=WG_QUICK_TIMEOUT if timeout is None else timeout)
+        return process.wait(timeout=WG_QUICK_TIMEOUT)
     except subprocess.TimeoutExpired:
         terminate_process_group(process)
         return None
-
-
-def unowned_wireguard_index(name):
-    index = wireguard_links().get(name, 0)
-    if not index or name in unit_names("list-units", "active"):
-        return 0
-    for other in (RUNTIME / "status").glob("*/" + name):
-        if active_index(other, name):
-            return 0
-    return index
 
 
 def change(uid, action, name, config):
@@ -234,9 +223,12 @@ def change_locked(uid, action, name, config):
         if active:
             raise Failure("alreadyActive")
         if action == "pair":
-            index = unowned_wireguard_index(name)
-            if not index:
+            index = wireguard_links().get(name)
+            if not index or name in unit_names("list-units", "active"):
                 raise Failure("nameInUse")
+            for other in (RUNTIME / "status").glob("*/" + name):
+                if active_index(other, name):
+                    raise Failure("nameInUse")
         elif interface_index(name):
             raise Failure("nameInUse")
         if not config or len(config) > LIMIT:
@@ -257,20 +249,13 @@ def change_locked(uid, action, name, config):
         marker.unlink(missing_ok=True)
         return {}
 
-    retained = 0
     # All hook output stays out of the UI and may contain secrets.
     with tempfile.TemporaryDirectory(dir=snapshot.parent) as directory:
         working_config = Path(directory) / snapshot.name
         atomic_write(working_config, snapshot.read_bytes(), 0o600)
         returncode = run_wg_quick(action, working_config)
-        if action == "up" and returncode is None and interface_index(name):
-            created = unowned_wireguard_index(name)
-            if created:
-                run_wg_quick("down", working_config, timeout=WG_QUICK_CLEANUP_TIMEOUT)
-                if interface_index(name) == created:
-                    retained = created
     index = interface_index(name)
-    if index and ((action == "up" and returncode == 0) or index == active or index == retained):
+    if index and ((action == "up" and returncode == 0) or index == active):
         atomic_write(marker, str(index).encode(), 0o644)
     else:
         snapshot.unlink(missing_ok=True)
@@ -287,20 +272,11 @@ def reconnect(uid, name, config):
 
 
 def reconnect_locked(uid, name, config):
-    saved, marker = paths(uid, name)
+    _, marker = paths(uid, name)
     if not active_index(marker, name) or name in unit_names("list-units", "active"):
         raise Failure("profileChanged")
-    previous = private_read(saved)
-    try:
-        change_locked(uid, "down", name, b"")
-        change_locked(uid, "up", name, config)
-    except (Failure, OSError, subprocess.SubprocessError) as error:
-        try:
-            if not active_index(marker, name):
-                change_locked(uid, "up", name, previous)
-        except (Failure, OSError, subprocess.SubprocessError) as rollback:
-            raise Failure("reconnectRestoreFailed") from rollback
-        raise Failure("editReconnectFailed") from error
+    change_locked(uid, "down", name, b"")
+    change_locked(uid, "up", name, config)
     return {}
 
 
@@ -319,27 +295,17 @@ def edit_service(uid, name, config, expected, service_active, direct_active):
     if not service_active and (direct_active != bool(active_index(marker, name))
                                or (not direct_active and interface_index(name))):
         raise Failure("profileChanged")
-    installed = False
+    if service_active:
+        service_action("stop", name, b"", "")
+    atomic_write(path, config, 0o600)
     try:
-        if service_active:
-            service_action("stop", name, b"", "")
-        atomic_write(path, config, 0o600)
-        installed = True
         if service_active:
             service_action("start", name, b"", hashlib.sha256(config).hexdigest())
         elif direct_active:
             reconnect_locked(uid, name, config)
-    except (Failure, OSError, subprocess.SubprocessError) as error:
-        try:
-            if installed:
-                atomic_write(path, previous, 0o600)
-            if service_active and name not in unit_names("list-units", "active"):
-                service_action("start", name, b"", hashlib.sha256(previous).hexdigest())
-        except (Failure, OSError, subprocess.SubprocessError) as rollback:
-            raise Failure("reconnectRestoreFailed") from rollback
-        if isinstance(error, Failure):
-            raise
-        raise Failure("editReconnectFailed") from error
+    except (Failure, OSError, subprocess.SubprocessError):
+        atomic_write(path, previous, 0o600)
+        raise
     return {}
 
 
