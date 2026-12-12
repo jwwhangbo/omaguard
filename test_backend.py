@@ -328,6 +328,89 @@ class ProfilesTest(unittest.TestCase):
         with system.operation_lock(timeout=0.2):
             pass
 
+    def test_timed_out_up_rolls_back_verified_interface(self):
+        calls = []
+        index = 0
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append((action, working_config.read_bytes(), timeout))
+            if action == "up":
+                index = 42
+                self.live["test"] = 42
+                return None
+            index = 0
+            self.live.pop("test", None)
+            return 0
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", HOOK)
+
+        self.assertEqual(calls, [("up", HOOK, None), ("down", HOOK, system.WG_QUICK_CLEANUP_TIMEOUT)])
+        snapshot, marker = system.paths(1000, "test")
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_timed_out_up_retains_state_when_rollback_leaves_verified_interface(self):
+        calls = []
+        index = 0
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append((action, working_config.read_bytes(), timeout))
+            if action == "up":
+                index = 42
+                self.live["test"] = 42
+                return None
+            if timeout is not None:
+                return None
+            index = 0
+            self.live.pop("test", None)
+            return 0
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", HOOK)
+            snapshot, marker = system.paths(1000, "test")
+            self.assertEqual(snapshot.read_bytes(), HOOK)
+            self.assertEqual(system.active_index(marker, "test"), 42)
+            # User can safely disconnect the retained interface afterwards.
+            system.change(1000, "down", "test", b"")
+            self.assertEqual(system.active_index(marker, "test"), 0)
+
+        self.assertEqual(
+            calls,
+            [("up", HOOK, None), ("down", HOOK, system.WG_QUICK_CLEANUP_TIMEOUT), ("down", HOOK, None)],
+        )
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
+    def test_timed_out_up_does_not_touch_unverified_external_interface(self):
+        calls = []
+        index = 0
+
+        def fake_wg_quick(action, working_config, timeout=None):
+            nonlocal index
+            calls.append(action)
+            index = 41
+            return None
+
+        with patch.object(system, "interface_index", side_effect=lambda _: index), patch.object(
+            system, "run_wg_quick", side_effect=fake_wg_quick
+        ):
+            with self.assertRaisesRegex(system.Failure, "connectFailed"):
+                system.change(1000, "up", "test", HOOK)
+
+        self.assertEqual(calls, ["up"])
+        snapshot, marker = system.paths(1000, "test")
+        self.assertFalse(marker.exists())
+        self.assertFalse(snapshot.exists())
+
     def test_operation_lock_times_out_when_held(self):
         import fcntl
 
